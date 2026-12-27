@@ -51,10 +51,11 @@ cargo run --release
 cargo test
 ```
 
-To build the installer as well, install [Inno Setup 6](https://jrsoftware.org/isinfo.php), then:
+To build the installer as well, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and [cargo-about](https://github.com/EmbarkStudios/cargo-about), then:
 
 ```powershell
 cargo build --release
+.\notices\generate.ps1
 & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer\process-treemap.iss
 ```
 
@@ -68,3 +69,7 @@ The `VERSION` file sets the version of the executable, the installer and the rel
 2. Run the **Build** workflow on `main`, from the Actions tab or with `gh workflow run build.yml`.
 
 The workflow tags the commit and publishes the installer. It stops if that version has already been released.
+
+## Licence
+
+[MIT](LICENSE). The installer also includes the licences of the libraries that the program uses. `notices\about.toml` lists the licences that are allowed, and the build stops if a library has any other.

@@ -3,6 +3,7 @@ name = "process-treemap"
 # The version is in the VERSION file.
 edition = "2024"
 publish = false
+license = "MIT"
 description = "Treemap of process memory and CPU usage for Windows"
 
 [dependencies]

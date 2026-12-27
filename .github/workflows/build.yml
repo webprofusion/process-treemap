@@ -46,6 +46,24 @@ jobs:
       - run: cargo test --release --locked
       - run: cargo build --release --locked
 
+      - name: Install cargo-about
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: 0.9.3
+          SHA256: 9e2942533ef1c592c4a70bdb384cae1550a3f5fc9ae40379b6662e3d2f16fe02
+        run: |
+          $name = "cargo-about-$env:VERSION-x86_64-pc-windows-msvc"
+          $archive = "$env:RUNNER_TEMP\$name.tar.gz"
+          gh release download $env:VERSION --repo EmbarkStudios/cargo-about --pattern "$name.tar.gz" --output $archive
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ((Get-FileHash $archive).Hash -ne $env:SHA256) { throw "$name.tar.gz has the wrong hash" }
+          tar -xzf $archive -C $env:RUNNER_TEMP
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "$env:RUNNER_TEMP\$name" >> $env:GITHUB_PATH
+
+      - name: Generate the licence notices
+        run: notices\generate.ps1
+
       - name: Build the installer
         run: |
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp installer\process-treemap.iss

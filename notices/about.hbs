@@ -1,0 +1,20 @@
+THIRD-PARTY NOTICES
+
+Process Treemap includes the libraries below. Each licence is followed by its text
+and comes after the list of libraries that use it. The notices for the Rust
+standard library are in RUST-NOTICES.html.
+
+seahash does not publish a copyright line, so its licence below has a blank one. Its
+authors are ticki and Tom Almeida.
+{{#each licenses}}
+
+================================================================================
+{{{name}}}
+
+Used by:
+{{#each used_by}}
+  {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}} - {{{crate.repository}}}{{/if}}
+{{/each}}
+
+{{{text}}}
+{{/each}}

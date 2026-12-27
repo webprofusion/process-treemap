@@ -1,4 +1,5 @@
-; Builds the installer from target\release\process-treemap.exe:
+; Builds the installer from target\release\process-treemap.exe and the notices that
+; notices\generate.ps1 puts in dist:
 ;   iscc installer\process-treemap.iss
 
 #define VersionFile FileOpen("..\VERSION")
@@ -39,6 +40,9 @@ Name: desktopicon; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
 [Files]
 Source: "{#ExeDir}\process-treemap.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
+Source: "..\dist\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\RUST-NOTICES.html"; DestDir: "{app}"; Flags: ignoreversion
 
 [InstallDelete]
 ; Version 0.1.0 was called Memory Treemap.
