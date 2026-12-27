@@ -2,6 +2,8 @@
 
 A Windows desktop tool that shows which processes are using memory. Each tile is a process, and its area is the memory it uses. Built with Rust and [GPUI](https://gpui.rs/docs/).
 
+![The Memory Treemap window, with example processes grouped by name](assets/screenshot.png)
+
 ## Installing
 
 Download the installer from the [latest release](https://github.com/webprofusion/process-treemap/releases/latest). It needs 64-bit Windows 10 version 1703 or later. It installs for you alone unless you choose to install for everyone, which needs administrator rights.
