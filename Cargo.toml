@@ -1,9 +1,9 @@
 [package]
-name = "mem-treemap"
+name = "process-treemap"
 # The version is in the VERSION file.
 edition = "2024"
 publish = false
-description = "Treemap of process memory usage for Windows"
+description = "Treemap of process memory and CPU usage for Windows"
 
 [dependencies]
 gpui = "0.3"

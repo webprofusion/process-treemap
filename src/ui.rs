@@ -35,11 +35,38 @@ const STEADY: u32 = 0x383838;
 const GROWN: u32 = 0xdc3c3d;
 
 const MB: f64 = 1024. * 1024.;
-/// Sizes at the two ends of the size colours. Fixed, so that a process keeps its
-/// colour when others come and go.
-const SIZE_RANGE: (f64, f64) = (8. * MB, 2048. * MB);
-/// Change that reaches full colour.
-const CHANGE_RANGE: f64 = 256. * MB;
+const CPU_PERCENT: f64 = process::ALL_CPU as f64 / 100.;
+
+/// What the colours mean for one measure.
+struct Scale {
+    /// Sizes at the two ends of the size colours. Fixed, so that a process keeps
+    /// its colour when others come and go.
+    size: (f64, f64),
+    size_legend: (&'static str, &'static str),
+    /// Change that reaches full colour.
+    change: f64,
+    change_legend: (&'static str, &'static str),
+}
+
+const MEMORY_SCALE: Scale = Scale {
+    size: (8. * MB, 2048. * MB),
+    size_legend: ("8 MB or less", "2 GB or more"),
+    change: 256. * MB,
+    change_legend: ("−256 MB", "+256 MB since baseline"),
+};
+const CPU_SCALE: Scale = Scale {
+    size: (0.1 * CPU_PERCENT, 25. * CPU_PERCENT),
+    size_legend: ("0.1% or less", "25% or more"),
+    change: 10. * CPU_PERCENT,
+    change_legend: ("−10%", "+10% since baseline"),
+};
+
+fn scale(metric: Metric) -> &'static Scale {
+    match metric {
+        Metric::WorkingSet | Metric::Commit => &MEMORY_SCALE,
+        Metric::Cpu => &CPU_SCALE,
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ColorBy {
@@ -47,9 +74,10 @@ enum ColorBy {
     Change,
 }
 
-pub struct MemoryMap {
+pub struct ProcessMap {
+    processors: u32,
     snapshot: Snapshot,
-    baseline: Option<Baseline>,
+    baseline: Baseline,
     error: Option<String>,
     grouping: Grouping,
     metric: Metric,
@@ -62,7 +90,7 @@ pub struct MemoryMap {
     focus: FocusHandle,
 }
 
-impl MemoryMap {
+impl ProcessMap {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
@@ -87,9 +115,10 @@ impl MemoryMap {
             }
         })
         .detach();
-        let mut this = MemoryMap {
+        let mut this = ProcessMap {
+            processors: process::processors(),
             snapshot: Snapshot::default(),
-            baseline: None,
+            baseline: Baseline::new(),
             error: None,
             grouping: Grouping::Name,
             metric: Metric::WorkingSet,
@@ -112,10 +141,13 @@ impl MemoryMap {
 
     fn receive(&mut self, result: std::io::Result<Snapshot>) {
         match result {
-            Ok(snapshot) => {
+            Ok(mut snapshot) => {
+                // CPU use takes two readings, so the second replaces the first baseline.
+                let starting = self.snapshot.system.cpu.is_none();
+                snapshot.measure_cpu(&self.snapshot, self.processors);
                 self.snapshot = snapshot;
                 self.error = None;
-                if self.baseline.is_none() {
+                if starting {
                     self.reset_baseline();
                 }
                 self.rebuild();
@@ -126,7 +158,7 @@ impl MemoryMap {
 
     fn reset_baseline(&mut self) {
         let processes = self.snapshot.processes.iter();
-        self.baseline = Some(processes.map(|p| (p.id, p.clone())).collect());
+        self.baseline = processes.map(|p| (p.id, p.clone())).collect();
     }
 
     fn rebuild(&mut self) {
@@ -134,7 +166,7 @@ impl MemoryMap {
             &self.snapshot.processes,
             self.grouping,
             self.metric,
-            self.baseline.as_ref().unwrap_or(&Baseline::new()),
+            &self.baseline,
             &self.filter,
         ));
         // Leave any group that no longer exists.
@@ -218,8 +250,9 @@ impl MemoryMap {
             }))
         });
         let metrics = [
-            ("working-set", "In RAM", Metric::WorkingSet),
+            ("working-set", "RAM", Metric::WorkingSet),
             ("commit", "Committed", Metric::Commit),
+            ("cpu", "CPU", Metric::Cpu),
         ]
         .map(|(id, text, value)| {
             choice(id, text, self.metric == value).on_click(cx.listener(move |this, _, _, cx| {
@@ -257,7 +290,7 @@ impl MemoryMap {
             .gap_x_4()
             .gap_y_2()
             .child(set("Group", groupings.into()))
-            .child(set("Memory", metrics.into()))
+            .child(set("Show", metrics.into()))
             .child(set("Colour", colors.into()))
             .child(
                 button("pause", if self.paused { "Resume" } else { "Pause" }).on_click(
@@ -301,9 +334,11 @@ impl MemoryMap {
         });
         let current = path[last];
         let system = &self.snapshot.system;
-        let (what, used, total) = match self.metric {
-            Metric::WorkingSet => ("RAM", system.physical_used, system.physical_total),
-            Metric::Commit => ("Commit", system.commit_used, system.commit_limit),
+        let of = |used, total| format!("{} of {}", bytes(used), bytes(total));
+        let (what, used) = match self.metric {
+            Metric::WorkingSet => ("RAM", of(system.physical_used, system.physical_total)),
+            Metric::Commit => ("Commit", of(system.commit_used, system.commit_limit)),
+            Metric::Cpu => ("CPU", system.cpu.map_or("measuring…".into(), percent)),
         };
         row()
             .justify_between()
@@ -322,22 +357,24 @@ impl MemoryMap {
                             .text_color(rgb(MUTED))
                             .child(format!(
                                 "{} in {}",
-                                bytes(current.value),
+                                amount(self.metric, current.value),
                                 processes(current.count)
                             )),
                     ),
             )
-            .child(div().flex_none().text_color(rgb(MUTED)).child(format!(
-                "{what} in use, whole system: {} of {}",
-                bytes(used),
-                bytes(total)
-            )))
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(rgb(MUTED))
+                    .child(format!("{what} in use, whole system: {used}")),
+            )
     }
 
     fn footer(&self) -> Div {
-        let (from, to, low, high) = match self.color_by {
-            ColorBy::Size => (SMALL, LARGE, "8 MB or less", "2 GB or more"),
-            ColorBy::Change => (SHRUNK, GROWN, "−256 MB", "+256 MB since baseline"),
+        let scale = scale(self.metric);
+        let (from, to, (low, high)) = match self.color_by {
+            ColorBy::Size => (SMALL, LARGE, scale.size_legend),
+            ColorBy::Change => (SHRUNK, GROWN, scale.change_legend),
         };
         let bar = |from, to| {
             div().h(px(10.)).w(px(70.)).bg(linear_gradient(
@@ -368,18 +405,25 @@ impl MemoryMap {
     }
 }
 
-impl Render for MemoryMap {
+impl Render for ProcessMap {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let path = self.zoomed();
         let view = cx.entity();
         let root = self.root.clone();
         let zoom = self.zoom.clone();
-        let color_by = self.color_by;
-        let empty = path[path.len() - 1].children.is_empty().then(|| {
+        let (metric, color_by) = (self.metric, self.color_by);
+        let current = path[path.len() - 1];
+        let empty = (current.value == 0).then(|| {
             let message = if self.snapshot.processes.is_empty() {
                 "Reading processes…".to_string()
-            } else {
+            } else if current.children.is_empty() {
                 format!("No process matches “{}”", self.filter)
+            } else if metric != Metric::Cpu {
+                "No memory in use here".to_string()
+            } else if self.snapshot.system.cpu.is_none() {
+                "Measuring CPU use…".to_string()
+            } else {
+                "No CPU in use here".to_string()
             };
             row()
                 .size_full()
@@ -401,7 +445,7 @@ impl Render for MemoryMap {
             div().relative().size_full().overflow_hidden().children(
                 layout::tiles(current, area)
                     .iter()
-                    .map(|tile| draw_tile(tile, color_by, &view)),
+                    .map(|tile| draw_tile(tile, metric, color_by, &view)),
             )
         });
         div()
@@ -441,7 +485,12 @@ impl Render for MemoryMap {
     }
 }
 
-fn draw_tile(tile: &Tile, color_by: ColorBy, view: &Entity<MemoryMap>) -> AnyElement {
+fn draw_tile(
+    tile: &Tile,
+    metric: Metric,
+    color_by: ColorBy,
+    view: &Entity<ProcessMap>,
+) -> AnyElement {
     let Rect { x, y, w, h } = tile.rect;
     let node = tile.node;
     let mut hasher = DefaultHasher::new();
@@ -470,7 +519,12 @@ fn draw_tile(tile: &Tile, color_by: ColorBy, view: &Entity<MemoryMap>) -> AnyEle
                 .as_ref()
                 .and_then(|p| process::command_line(p.id.pid));
             let node = details.clone();
-            cx.new(|_| Details { node, command_line }).into()
+            cx.new(|_| Details {
+                node,
+                metric,
+                command_line,
+            })
+            .into()
         })
         .tooltip_show_delay(Duration::from_millis(150))
         .when_some(group, |s, group| {
@@ -505,7 +559,7 @@ fn draw_tile(tile: &Tile, color_by: ColorBy, view: &Entity<MemoryMap>) -> AnyEle
                     div()
                         .flex_none()
                         .text_color(rgb(0xc2c2c2))
-                        .child(bytes(node.value)),
+                        .child(amount(metric, node.value)),
                 )
             });
         return frame
@@ -515,12 +569,12 @@ fn draw_tile(tile: &Tile, color_by: ColorBy, view: &Entity<MemoryMap>) -> AnyEle
     }
 
     let color = match color_by {
-        ColorBy::Size => size_color(node.value),
-        ColorBy::Change => change_color(node.delta),
+        ColorBy::Size => size_color(metric, node.value),
+        ColorBy::Change => change_color(metric, node.delta),
     };
     let value = match color_by {
-        ColorBy::Size => bytes(node.value),
-        ColorBy::Change => change(node.delta),
+        ColorBy::Size => amount(metric, node.value),
+        ColorBy::Change => change(metric, node.delta),
     };
     let tile = frame
         .id(id)
@@ -541,6 +595,7 @@ fn draw_tile(tile: &Tile, color_by: ColorBy, view: &Entity<MemoryMap>) -> AnyEle
 /// The tooltip for a process or group.
 struct Details {
     node: Node,
+    metric: Metric,
     command_line: Option<String>,
 }
 
@@ -554,11 +609,17 @@ impl Render for Details {
                 .child(value)
         };
         let node = &self.node;
+        let changed = match self.metric {
+            Metric::WorkingSet => "RAM since baseline",
+            Metric::Commit => "Committed since baseline",
+            Metric::Cpu => "CPU since baseline",
+        };
         let body = match &node.process {
             Some(Process {
                 id,
                 private_working_set,
                 commit,
+                cpu,
                 threads,
                 handles,
                 ..
@@ -566,14 +627,15 @@ impl Render for Details {
                 line("PID", id.pid.to_string()),
                 line("In RAM", bytes(*private_working_set)),
                 line("Committed", bytes(*commit)),
-                line("Change since baseline", change(node.delta)),
+                line("CPU", percent(*cpu)),
+                line(changed, change(self.metric, node.delta)),
                 line("Threads", threads.to_string()),
                 line("Handles", handles.to_string()),
             ],
             None => vec![
-                line("Total", bytes(node.value)),
+                line("Total", amount(self.metric, node.value)),
                 line("Processes", node.count.to_string()),
-                line("Change in running processes", change(node.delta)),
+                line(changed, change(self.metric, node.delta)),
             ],
         };
         let title = node.process.as_ref().map_or(&node.label, |p| &p.name);
@@ -641,10 +703,21 @@ fn bytes(value: u64) -> String {
     }
 }
 
-fn change(delta: i64) -> String {
-    let size = bytes(delta.unsigned_abs());
+fn percent(cpu: u64) -> String {
+    format!("{:.1}%", cpu as f64 / CPU_PERCENT)
+}
+
+fn amount(metric: Metric, value: u64) -> String {
+    match metric {
+        Metric::WorkingSet | Metric::Commit => bytes(value),
+        Metric::Cpu => percent(value),
+    }
+}
+
+fn change(metric: Metric, delta: i64) -> String {
+    let size = amount(metric, delta.unsigned_abs());
     match delta {
-        _ if size == "0.0 MB" => "No change".into(),
+        _ if size == amount(metric, 0) => "No change".into(),
         ..0 => format!("−{size}"),
         _ => format!("+{size}"),
     }
@@ -658,8 +731,8 @@ fn mix(from: u32, to: u32, t: f64) -> u32 {
     channel(16) | channel(8) | channel(0)
 }
 
-fn size_color(value: u64) -> u32 {
-    let (min, max) = SIZE_RANGE;
+fn size_color(metric: Metric, value: u64) -> u32 {
+    let (min, max) = scale(metric).size;
     mix(
         SMALL,
         LARGE,
@@ -667,10 +740,10 @@ fn size_color(value: u64) -> u32 {
     )
 }
 
-fn change_color(delta: i64) -> u32 {
+fn change_color(metric: Metric, delta: i64) -> u32 {
     let end = if delta < 0 { SHRUNK } else { GROWN };
     // The square root brings out small leaks.
-    let t = (delta.unsigned_abs() as f64 / CHANGE_RANGE).sqrt();
+    let t = (delta.unsigned_abs() as f64 / scale(metric).change).sqrt();
     mix(STEADY, end, t)
 }
 
@@ -685,17 +758,23 @@ mod tests {
         assert_eq!(bytes(mb * 3 / 2), "1.5 MB");
         assert_eq!(bytes(mb * 340), "340 MB");
         assert_eq!(bytes(mb * 1024), "1.00 GB");
-        assert_eq!(change(-(mb as i64) * 20), "−20 MB");
-        assert_eq!(change(mb as i64 * 2), "+2.0 MB");
-        assert_eq!(change(-100), "No change");
+        let ram = Metric::WorkingSet;
+        assert_eq!(change(ram, -(mb as i64) * 20), "−20 MB");
+        assert_eq!(change(ram, mb as i64 * 2), "+2.0 MB");
+        assert_eq!(change(ram, -100), "No change");
+        assert_eq!(amount(Metric::Cpu, 62_500), "6.2%");
+        assert_eq!(change(Metric::Cpu, -31_000), "−3.1%");
+        assert_eq!(change(Metric::Cpu, 400), "No change");
     }
 
     #[test]
     fn colors_stop_at_the_ends_of_the_scale() {
-        assert_eq!(size_color(0), SMALL);
-        assert_eq!(size_color(1 << 40), LARGE);
-        assert_eq!(change_color(0), STEADY);
-        assert_eq!(change_color(1 << 40), GROWN);
-        assert_eq!(change_color(-(1 << 40)), SHRUNK);
+        for metric in [Metric::WorkingSet, Metric::Commit, Metric::Cpu] {
+            assert_eq!(size_color(metric, 0), SMALL);
+            assert_eq!(size_color(metric, 1 << 40), LARGE);
+            assert_eq!(change_color(metric, 0), STEADY);
+            assert_eq!(change_color(metric, 1 << 40), GROWN);
+            assert_eq!(change_color(metric, -(1 << 40)), SHRUNK);
+        }
     }
 }

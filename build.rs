@@ -26,9 +26,9 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "FileDescription", "Memory Treemap"
-            VALUE "ProductName", "Memory Treemap"
-            VALUE "OriginalFilename", "mem-treemap.exe"
+            VALUE "FileDescription", "Process Treemap"
+            VALUE "ProductName", "Process Treemap"
+            VALUE "OriginalFilename", "process-treemap.exe"
             VALUE "FileVersion", "{version}"
             VALUE "ProductVersion", "{version}"
         END

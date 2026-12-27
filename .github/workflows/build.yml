@@ -48,13 +48,13 @@ jobs:
 
       - name: Build the installer
         run: |
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp installer\mem-treemap.iss
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp installer\process-treemap.iss
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: installer
-          path: dist/mem-treemap-${{ steps.version.outputs.version }}-setup.exe
+          path: dist/process-treemap-${{ steps.version.outputs.version }}-setup.exe
           if-no-files-found: error
 
   release:
@@ -72,5 +72,5 @@ jobs:
           VERSION: ${{ needs.build.outputs.version }}
         run: |
           gh run download "$GITHUB_RUN_ID" --name installer
-          gh release create "v$VERSION" "mem-treemap-$VERSION-setup.exe" \
-            --target "$GITHUB_SHA" --title "Memory Treemap $VERSION" --generate-notes
+          gh release create "v$VERSION" "process-treemap-$VERSION-setup.exe" \
+            --target "$GITHUB_SHA" --title "Process Treemap $VERSION" --generate-notes

@@ -1,6 +1,6 @@
-//! Reads process and system memory figures from Windows.
+//! Reads process and system figures from Windows.
 
-use std::{ffi::c_void, io, mem::size_of, ptr::null_mut};
+use std::{collections::HashMap, ffi::c_void, io, mem::size_of, ptr::null_mut};
 use windows_sys::{
     Wdk::System::{
         SystemInformation::{NtQuerySystemInformation, SystemProcessInformation},
@@ -10,8 +10,11 @@ use windows_sys::{
         Foundation::{CloseHandle, STATUS_INFO_LENGTH_MISMATCH, UNICODE_STRING},
         System::{
             ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION},
-            Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
-            WindowsProgramming::SYSTEM_PROCESS_INFORMATION,
+            Threading::{
+                ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, OpenProcess,
+                PROCESS_QUERY_LIMITED_INFORMATION,
+            },
+            WindowsProgramming::{QueryUnbiasedInterruptTime, SYSTEM_PROCESS_INFORMATION},
         },
     },
 };
@@ -33,34 +36,85 @@ pub struct Process {
     pub private_working_set: u64,
     /// Private memory promised to the process, in RAM or in the page file.
     pub commit: u64,
+    /// Processor time used since the process started, in units of 100 ns.
+    pub cpu_time: u64,
+    /// Share of the PC's processors between the last two readings, out of `ALL_CPU`.
+    pub cpu: u64,
     pub threads: u32,
     pub handles: u32,
 }
 
+/// Every processor fully busy.
+pub const ALL_CPU: u64 = 1_000_000;
+
 #[derive(Clone, Copy, Debug, Default)]
-pub struct SystemMemory {
+pub struct System {
     pub physical_used: u64,
     pub physical_total: u64,
     pub commit_used: u64,
     pub commit_limit: u64,
+    /// Share of the processors in use, out of `ALL_CPU`. Needs two readings.
+    pub cpu: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub processes: Vec<Process>,
-    pub system: SystemMemory,
+    pub system: System,
+    /// Time that the PC has been awake, in units of 100 ns.
+    clock: u64,
+    /// Processor time spent idle, over all processors, in units of 100 ns.
+    idle_time: u64,
+}
+
+impl Snapshot {
+    /// Works out how busy the processors have been since an earlier reading.
+    pub fn measure_cpu(&mut self, earlier: &Snapshot, processors: u32) {
+        let capacity = self.clock.saturating_sub(earlier.clock) * processors as u64;
+        if earlier.processes.is_empty() || capacity == 0 {
+            return;
+        }
+        let share = |now: u64, before: u64| {
+            let used = now.saturating_sub(before) as u128;
+            (used * ALL_CPU as u128 / capacity as u128).min(ALL_CPU as u128) as u64
+        };
+        let before: HashMap<ProcessId, u64> = earlier
+            .processes
+            .iter()
+            .map(|p| (p.id, p.cpu_time))
+            .collect();
+        for p in &mut self.processes {
+            // A process missing from the earlier reading has started since.
+            p.cpu = share(p.cpu_time, before.get(&p.id).copied().unwrap_or(0));
+        }
+        self.system.cpu = Some(ALL_CPU - share(self.idle_time, earlier.idle_time));
+    }
 }
 
 pub fn snapshot() -> io::Result<Snapshot> {
+    let (processes, idle_time) = processes()?;
+    let mut clock = 0;
+    // SAFETY: clock is writable.
+    if unsafe { QueryUnbiasedInterruptTime(&mut clock) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
     Ok(Snapshot {
-        processes: processes()?,
+        processes,
         system: system_memory()?,
+        clock,
+        idle_time,
     })
 }
 
-/// Lists every process with one system call. Unlike opening each process, this
+/// The number of logical processors.
+pub fn processors() -> u32 {
+    // SAFETY: the call takes no pointers.
+    unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }
+}
+
+/// Lists every process, and the idle time, with one system call. Unlike opening each process, this
 /// includes protected and other users' processes without elevation.
-fn processes() -> io::Result<Vec<Process>> {
+fn processes() -> io::Result<(Vec<Process>, u64)> {
     // u64 elements keep the buffer aligned for the records.
     let mut buffer = vec![0u64; 128 * 1024];
     loop {
@@ -90,6 +144,7 @@ fn processes() -> io::Result<Vec<Process>> {
     }
 
     let mut result = Vec::with_capacity(512);
+    let mut idle_time = 0;
     let mut record = buffer.as_ptr().cast::<u8>();
     loop {
         // SAFETY: Windows filled the buffer with a chain of aligned records, and
@@ -99,31 +154,38 @@ fn processes() -> io::Result<Vec<Process>> {
             (info, unicode_string(&info.ImageName))
         };
         let pid = info.UniqueProcessId as usize as u32;
-        // PID 0 is the idle process, which is not a real one.
-        if pid != 0 {
+        let reserved = |offset| reserved_i64(&info.Reserved1, offset);
+        let cpu_time = (reserved(32) + reserved(40)).max(0) as u64;
+        // PID 0 is not a real process. It counts the time that processors are idle.
+        if pid == 0 {
+            idle_time = cpu_time;
+        } else {
             result.push(Process {
                 id: ProcessId {
                     pid,
-                    created: reserved_i64(&info.Reserved1, 24),
+                    created: reserved(24),
                 },
                 parent_pid: info.Reserved2 as usize as u32,
                 name,
-                private_working_set: reserved_i64(&info.Reserved1, 0).max(0) as u64,
+                private_working_set: reserved(0).max(0) as u64,
                 commit: info.PrivatePageCount as u64,
+                cpu_time,
+                cpu: 0,
                 threads: info.NumberOfThreads,
                 handles: info.HandleCount,
             });
         }
         if info.NextEntryOffset == 0 {
-            return Ok(result);
+            return Ok((result, idle_time));
         }
         // SAFETY: a non-zero offset leads to the next record in the buffer.
         record = unsafe { record.add(info.NextEntryOffset as usize) };
     }
 }
 
-/// `Reserved1` holds WorkingSetPrivateSize at offset 0 and CreateTime at 24. The
-/// SDK header leaves them unnamed, but the layout has been stable since Vista.
+/// `Reserved1` holds WorkingSetPrivateSize at offset 0, CreateTime at 24, UserTime
+/// at 32 and KernelTime at 40. The SDK header leaves them unnamed, but the layout
+/// has been stable since Vista.
 fn reserved_i64(reserved: &[u8; 48], offset: usize) -> i64 {
     i64::from_ne_bytes(reserved[offset..offset + 8].try_into().unwrap())
 }
@@ -138,7 +200,7 @@ unsafe fn unicode_string(s: &UNICODE_STRING) -> String {
     String::from_utf16_lossy(units)
 }
 
-fn system_memory() -> io::Result<SystemMemory> {
+fn system_memory() -> io::Result<System> {
     let mut info = PERFORMANCE_INFORMATION::default();
     // SAFETY: info is writable and its true size is passed.
     let ok =
@@ -147,11 +209,12 @@ fn system_memory() -> io::Result<SystemMemory> {
         return Err(io::Error::last_os_error());
     }
     let bytes = |pages: usize| pages as u64 * info.PageSize as u64;
-    Ok(SystemMemory {
+    Ok(System {
         physical_used: bytes(info.PhysicalTotal.saturating_sub(info.PhysicalAvailable)),
         physical_total: bytes(info.PhysicalTotal),
         commit_used: bytes(info.CommitTotal),
         commit_limit: bytes(info.CommitLimit),
+        cpu: None,
     })
 }
 
@@ -209,9 +272,66 @@ mod tests {
         assert!(total < snapshot.system.physical_total);
     }
 
+    fn reading(clock: u64, idle_time: u64, used: &[(u32, u64)]) -> Snapshot {
+        let process = |&(pid, cpu_time): &(u32, u64)| Process {
+            id: ProcessId { created: 1, pid },
+            parent_pid: 0,
+            name: String::new(),
+            private_working_set: 0,
+            commit: 0,
+            cpu_time,
+            cpu: 0,
+            threads: 1,
+            handles: 1,
+        };
+        Snapshot {
+            processes: used.iter().map(process).collect(),
+            clock,
+            idle_time,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn cpu_is_the_share_of_all_processors_between_readings() {
+        let first = reading(1_000, 5_000, &[(1, 900), (2, 50)]);
+        // 4 processors for 100 units of time can do 400 units of work.
+        let mut second = reading(1_100, 5_200, &[(1, 1_000), (2, 50), (3, 40)]);
+        second.measure_cpu(&first, 4);
+        let shares: Vec<u64> = second.processes.iter().map(|p| p.cpu).collect();
+        assert_eq!(shares, [250_000, 0, 100_000]);
+        assert_eq!(second.system.cpu, Some(500_000));
+    }
+
+    #[test]
+    fn cpu_needs_two_readings() {
+        let mut first = reading(1_000, 5_000, &[(1, 900)]);
+        first.measure_cpu(&Snapshot::default(), 4);
+        assert_eq!((first.processes[0].cpu, first.system.cpu), (0, None));
+        let mut again = first.clone();
+        again.measure_cpu(&first, 4);
+        assert_eq!(again.system.cpu, None);
+    }
+
+    #[test]
+    fn measures_its_own_cpu_use() {
+        let first = snapshot().unwrap();
+        let start = std::time::Instant::now();
+        while start.elapsed().as_millis() < 400 {
+            std::hint::black_box(start);
+        }
+        let mut second = snapshot().unwrap();
+        second.measure_cpu(&first, processors());
+        let me = std::process::id();
+        let me = second.processes.iter().find(|p| p.id.pid == me).unwrap();
+        let one_processor = ALL_CPU / processors() as u64;
+        assert!(me.cpu > one_processor / 4, "{} of {one_processor}", me.cpu);
+        assert!(second.system.cpu.unwrap() >= me.cpu / 2);
+    }
+
     #[test]
     fn reads_own_command_line() {
         let line = command_line(std::process::id()).unwrap();
-        assert!(line.contains("mem_treemap"), "{line}");
+        assert!(line.contains("process_treemap"), "{line}");
     }
 }

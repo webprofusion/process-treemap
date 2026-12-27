@@ -17,6 +17,7 @@ pub enum Grouping {
 pub enum Metric {
     WorkingSet,
     Commit,
+    Cpu,
 }
 
 impl Metric {
@@ -24,6 +25,7 @@ impl Metric {
         match self {
             Metric::WorkingSet => process.private_working_set,
             Metric::Commit => process.commit,
+            Metric::Cpu => process.cpu,
         }
     }
 }
@@ -79,7 +81,7 @@ impl Node {
     }
 }
 
-/// Memory use of each process at an earlier moment.
+/// Each process at an earlier moment.
 pub type Baseline = HashMap<ProcessId, Process>;
 
 pub fn build(
@@ -174,6 +176,8 @@ mod tests {
             name: name.into(),
             private_working_set: mb,
             commit: mb * 2,
+            cpu_time: 0,
+            cpu: mb * 3,
             threads: 1,
             handles: 1,
         }
@@ -248,5 +252,7 @@ mod tests {
         let root = build(&sample(), Grouping::Flat, Metric::Commit, &baseline, "web");
         let deltas: Vec<i64> = root.children.iter().map(|c| c.delta).collect();
         assert_eq!(deltas, [-60, 100]);
+        let root = build(&sample(), Grouping::Flat, Metric::Cpu, &baseline, "web");
+        assert_eq!((root.value, root.delta), (450, 60));
     }
 }
